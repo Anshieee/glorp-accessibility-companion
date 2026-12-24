@@ -1,6 +1,7 @@
 /** Opt-in offline diagnostic. Never replaces the authoritative Glorp gate. */
 import type { Gate } from "./contracts.js";
 import { direction } from "./direction.js";
+import { families, localized } from "./localized.js";
 import { z } from "zod";
 
 const text = z.string().max(2048);
@@ -12,6 +13,8 @@ const control = z.object({
   action: z.boolean().nullable().optional(), similarity: z.number().min(-1).max(1).optional(),
 });
 export const intentInput = z.object({
+  locale: z.string().max(40).default("en"),
+  context: z.object({family:z.enum(families), before:z.boolean(),after:z.boolean().optional(),mode:z.enum(["action","stable"])}).optional(),
   gate: z.enum(["pass","fail","review_required","not_evaluated"]),
   reference: control.extend({name: usable}),
   candidates: z.array(control).max(2000),
@@ -34,7 +37,7 @@ function similarity(a: Control, b: Control) {
 }
 
 export function verifyIntent(input: unknown) {
-  const {gate, reference, candidates, aliases, conflicts} = intentInput.parse(input);
+  const {gate, reference, candidates, aliases, conflicts, locale, context} = intentInput.parse(input);
   const ranked = candidates.map((c,index) => ({index, score: similarity(reference,c)}))
     .sort((a,b) => b.score - a.score);
   const top = ranked[0];
@@ -44,12 +47,17 @@ export function verifyIntent(input: unknown) {
   const candidate = match === null ? undefined : candidates[match];
   const reported = norm(candidate?.name ?? "");
   const expected = norm(reference.name);
-  const polarity = direction(expected,reported);
+  const english = /^en(?:[-_]|$)/i.test(locale);
+  const legacy = english && !context ? direction(expected,reported) : "unknown";
+  const polarity = legacy === "unknown" ? localized(expected,reported,locale,context) : legacy;
   const conflict = polarity === "opposite" || conflicts.map(norm).includes(reported);
   const known = [expected,...aliases.map(norm)].includes(reported);
   const label = !reported || (known && conflict) ? "unknown" :
     conflict ? "conflict" : known ? "confirmed" : "unknown";
-  const action = candidate?.action ?? null;
+  const observed = candidate?.action ?? null;
+  const transition = !context || !candidate || context.after === undefined ? null : context.after !== context.before;
+  const action = !context ? observed : observed === false || transition === false ? false :
+    observed === true && transition === true ? true : null;
   const blocked = gate === "fail" || action === false || label === "conflict";
   const decision = blocked ? "reject" :
     gate === "pass" && label === "confirmed" && action === true ? "accept" : "review";
@@ -57,7 +65,7 @@ export function verifyIntent(input: unknown) {
   // reverse the operation. Never promote a suggestion to an approved alias.
   const suggestion = label === "unknown" && reported && !conflict &&
     (candidate?.similarity ?? -1) >= .65 ? "inspect_possible_alias" : null;
-  return {gate: gate satisfies Gate, decision, match, polarity, label, action, suggestion,
+  return {gate: gate satisfies Gate, decision, match, polarity, transition, label, action, suggestion,
     score: top && top.score >= 0 ? top.score : null,
     margin: ranked.length > 1 ? margin : null};
 }
